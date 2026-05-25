@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Voice Agent</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      body {
+        font-family: "Segoe UI", system-ui, sans-serif;
+        background: #0f1117;
+        color: #e1e4e8;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        min-height: 100vh;
+        padding: 2rem;
+      }
+      h1 {
+        font-size: 1.4rem;
+        margin-bottom: 1rem;
+        color: #8b9cf7;
+      }
+      #status {
+        font-size: 0.85rem;
+        color: #6b7280;
+        margin-bottom: 0.5rem;
+      }
+      #status.connected {
+        color: #34d399;
+      }
+      #status.error {
+        color: #f87171;
+      }
+      #debug {
+        font-size: 0.75rem;
+        color: #4b5563;
+        margin-bottom: 1.5rem;
+        max-width: 600px;
+        text-align: center;
+      }
+      #transcript {
+        width: 100%;
+        max-width: 600px;
+        flex: 1;
+        overflow-y: auto;
+        margin-bottom: 1.5rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+      .msg {
+        padding: 0.75rem 1rem;
+        border-radius: 12px;
+        max-width: 85%;
+        font-size: 0.95rem;
+        line-height: 1.4;
+      }
+      .msg.user {
+        background: #1e293b;
+        align-self: flex-end;
+        border-bottom-right-radius: 4px;
+      }
+      .msg.assistant {
+        background: #312e81;
+        align-self: flex-start;
+        border-bottom-left-radius: 4px;
+      }
+      .msg.system {
+        background: #1c1917;
+        align-self: center;
+        color: #a8a29e;
+        font-size: 0.8rem;
+      }
+      .msg .label {
+        font-size: 0.7rem;
+        text-transform: uppercase;
+        color: #6b7280;
+        margin-bottom: 0.25rem;
+      }
+      #mic-btn {
+        width: 80px;
+        height: 80px;
+        border-radius: 50%;
+        border: 3px solid #4f46e5;
+        background: transparent;
+        color: #8b9cf7;
+        font-size: 1.8rem;
+        cursor: pointer;
+        transition: all 0.2s;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #mic-btn:hover {
+        background: #1e1b4b;
+      }
+      #mic-btn.recording {
+        border-color: #ef4444;
+        background: #450a0a;
+        color: #fca5a5;
+        animation: pulse 1s infinite;
+      }
+      #mic-btn.processing {
+        border-color: #f59e0b;
+        opacity: 0.6;
+        cursor: wait;
+      }
+      #mic-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      #mic-hint {
+        font-size: 0.8rem;
+        color: #6b7280;
+        margin-top: 0.75rem;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.4);
+        }
+        50% {
+          box-shadow: 0 0 0 12px rgba(239, 68, 68, 0);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Voice Agent</h1>
+    <div id="status">Connecting...</div>
+    <div id="debug"></div>
+    <div id="transcript"></div>
+    <button id="mic-btn" disabled>🎀</button>
+    <div id="mic-hint">Click to start recording, click again to stop</div>
+
+    <script>
+      const btn = document.getElementById("mic-btn");
+      const statusEl = document.getElementById("status");
+      const debugEl = document.getElementById("debug");
+      const transcript = document.getElementById("transcript");
+      const hintEl = document.getElementById("mic-hint");
+
+      let ws;
+      let recorder;
+      let chunks = [];
+      let isRecording = false;
+      let isProcessing = false;
+      let micStream = null;
+
+      function log(msg) {
+        console.log(`[VoiceAgent] ${msg}`);
+        debugEl.textContent = msg;
+      }
+
+      // ---- WebSocket ----
+      function connect() {
+        const proto = location.protocol === "https:" ? "wss" : "ws";
+        const url = `${proto}://${location.host}/ws/voice`;
+        log(`Connecting to ${url}`);
+        ws = new WebSocket(url);
+
+        ws.onopen = () => {
+          statusEl.textContent = "Connected";
+          statusEl.className = "connected";
+          btn.disabled = false;
+          log("WebSocket connected");
+        };
+
+        ws.onerror = (e) => {
+          log(`WebSocket error: ${e.type}`);
+        };
+
+        ws.onclose = (e) => {
+          statusEl.textContent = "Disconnected — reconnecting...";
+          statusEl.className = "error";
+          btn.disabled = true;
+          log(`WebSocket closed (code ${e.code})`);
+          setTimeout(connect, 3000);
+        };
+
+        ws.onmessage = (event) => {
+          if (typeof event.data === "string") {
+            const data = JSON.parse(event.data);
+            log(`Received: ${JSON.stringify(data).slice(0, 100)}`);
+
+            if (data.type === "transcript") {
+              addMessage("user", data.user);
+              addMessage("assistant", data.assistant);
+            } else if (data.type === "error") {
+              addMessage("system", `Error: ${data.error}`);
+            }
+          } else {
+            // Binary frame — play audio
+            log(`Received audio: ${event.data.size} bytes`);
+            const blob = new Blob([event.data], { type: "audio/wav" });
+            const audio = new Audio(URL.createObjectURL(blob));
+            audio.onended = () => log("Audio playback finished");
+            audio.onerror = (e) => log(`Audio playback error: ${e.type}`);
+            audio.play().catch((err) => log(`Play failed: ${err.message}`));
+
+            // Re-enable mic after response
+            isProcessing = false;
+            btn.classList.remove("processing");
+            btn.disabled = false;
+            hintEl.textContent =
+              "Click to start recording, click again to stop";
+          }
+        };
+      }
+
+      function addMessage(role, text) {
+        const div = document.createElement("div");
+        div.className = `msg ${role}`;
+        if (role === "system") {
+          div.textContent = text;
+        } else {
+          div.innerHTML = `<div class="label">${role}</div>${text}`;
+        }
+        transcript.appendChild(div);
+        transcript.scrollTop = transcript.scrollHeight;
+      }
+
+      // ---- Mic permission (request once upfront) ----
+      async function ensureMicAccess() {
+        if (micStream) return true;
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+          });
+          log("Mic access granted");
+          return true;
+        } catch (err) {
+          log(`Mic access denied: ${err.message}`);
+          addMessage("system", `Microphone access denied: ${err.message}`);
+          return false;
+        }
+      }
+
+      // ---- Recording (click to toggle) ----
+      btn.addEventListener("click", async () => {
+        if (isProcessing) return;
+
+        if (!isRecording) {
+          await startRecording();
+        } else {
+          stopRecording();
+        }
+      });
+
+      async function startRecording() {
+        const hasAccess = await ensureMicAccess();
+        if (!hasAccess) return;
+
+        // Get a fresh stream each time (some browsers mute reused streams)
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+          });
+
+          // Check supported mime types
+          let mimeType = "audio/webm;codecs=opus";
+          if (!MediaRecorder.isTypeSupported(mimeType)) {
+            mimeType = "audio/webm";
+          }
+          if (!MediaRecorder.isTypeSupported(mimeType)) {
+            mimeType = ""; // let browser pick default
+          }
+
+          log(`Starting recording (${mimeType || "default codec"})`);
+          recorder = new MediaRecorder(stream, mimeType ? { mimeType } : {});
+          chunks = [];
+
+          recorder.ondataavailable = (e) => {
+            if (e.data.size > 0) {
+              chunks.push(e.data);
+              log(`Chunk: ${e.data.size} bytes`);
+            }
+          };
+
+          recorder.onstop = () => {
+            const blob = new Blob(chunks, { type: mimeType || "audio/webm" });
+            log(
+              `Recording stopped. Total: ${blob.size} bytes, ${chunks.length} chunks`,
+            );
+
+            // Don't send tiny recordings (just a click, no speech)
+            if (blob.size < 1000) {
+              log("Recording too short, skipping");
+              addMessage(
+                "system",
+                "Recording too short — try speaking for at least 1 second",
+              );
+              isProcessing = false;
+              btn.classList.remove("processing");
+              btn.disabled = false;
+              hintEl.textContent =
+                "Click to start recording, click again to stop";
+              return;
+            }
+
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(blob);
+              log(`Sent ${blob.size} bytes to server`);
+              hintEl.textContent = "Processing...";
+            } else {
+              log("WebSocket not open, cannot send");
+              addMessage("system", "Not connected — please wait");
+              isProcessing = false;
+              btn.classList.remove("processing");
+            }
+
+            // Stop mic tracks
+            stream.getTracks().forEach((t) => t.stop());
+          };
+
+          recorder.onerror = (e) => {
+            log(`Recorder error: ${e.error?.name || e.type}`);
+          };
+
+          // Request data every 250ms so we actually get chunks
+          recorder.start(250);
+          isRecording = true;
+          btn.classList.add("recording");
+          hintEl.textContent = "Recording... click to stop";
+        } catch (err) {
+          log(`Recording failed: ${err.message}`);
+          addMessage("system", `Could not start recording: ${err.message}`);
+        }
+      }
+
+      function stopRecording() {
+        if (!recorder || recorder.state !== "recording") {
+          log("No active recording to stop");
+          return;
+        }
+
+        log("Stopping recording...");
+        isRecording = false;
+        isProcessing = true;
+        btn.classList.remove("recording");
+        btn.classList.add("processing");
+        btn.disabled = true;
+        recorder.stop();
+      }
+
+      // ---- Boot ----
+      connect();
+      log("Ready — click the mic button and speak");
+    </script>
+  </body>
+</html>
