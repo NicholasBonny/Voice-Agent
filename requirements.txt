@@ -9,3 +9,8 @@ pinecone-client==5.0.0
 sentence-transformers==3.0.0
 piper-tts==1.4.2
 numpy==1.26.4
+torch
+torchaudio
+transformers>=4.33.0
+soundfile
+huggingface_hub

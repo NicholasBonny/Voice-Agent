@@ -9,48 +9,57 @@ logger = logging.getLogger(__name__)
 class VoiceAgent:
     """
     Manages a single voice conversation session.
-    One instance per WebSocket connection.
-
-    Pipeline: Audio In → STT → RAG + LLM → TTS → Audio Out
+    Supports bilingual: English + Luganda.
+    Supports both voice and text input.
     """
 
     def __init__(self, max_history: int = 20):
         self.history: list[dict] = []
         self.max_history = max_history
+        self.language: str = "en"
+
+    def set_language(self, language: str):
+        self.language = language
+        logger.info(f"Language set to: {language}")
 
     async def process_turn(self, audio_bytes: bytes) -> tuple[bytes, str, str]:
-        """
-        Process one conversation turn.
+        """Full voice pipeline: Audio → STT → RAG + LLM → TTS → Audio."""
+        result = await transcribe(audio_bytes, language=self.language)
+        user_text = result["text"]
+        language = result["language"]
 
-        Args:
-            audio_bytes: Raw audio from the client mic.
-
-        Returns:
-            Tuple of (wav_audio_bytes, user_text, assistant_text)
-        """
-        # 1. Transcribe speech to text
-        user_text = await transcribe(audio_bytes)
         if not user_text:
             raise ValueError("Could not transcribe audio — empty result")
 
-        logger.info(f"User said: {user_text}")
+        logger.info(f"User [{language}]: {user_text}")
 
-        # 2. Add user message and get RAG-augmented response
         self.history.append({"role": "user", "content": user_text})
-        assistant_text = await chat_with_rag(self.history)
+        assistant_text = await chat_with_rag(self.history, language=language)
         self.history.append({"role": "assistant", "content": assistant_text})
 
-        logger.info(f"Assistant: {assistant_text}")
+        logger.info(f"Assistant [{language}]: {assistant_text}")
+        self._trim_history()
 
-        # 3. Trim history to avoid unbounded growth
+        audio_out = tts_engine.synthesize(assistant_text, language=language)
+        return audio_out, user_text, assistant_text
+
+    async def process_text(self, user_text: str, language: str = "en") -> tuple[bytes, str]:
+        """Text pipeline: skip STT → RAG + LLM → TTS → Audio."""
+        logger.info(f"Text [{language}]: {user_text}")
+
+        self.history.append({"role": "user", "content": user_text})
+        assistant_text = await chat_with_rag(self.history, language=language)
+        self.history.append({"role": "assistant", "content": assistant_text})
+
+        logger.info(f"Assistant [{language}]: {assistant_text}")
+        self._trim_history()
+
+        audio_out = tts_engine.synthesize(assistant_text, language=language)
+        return audio_out, assistant_text
+
+    def _trim_history(self):
         if len(self.history) > self.max_history:
             self.history = self.history[-self.max_history:]
 
-        # 4. Synthesize response to speech
-        audio_out = tts_engine.synthesize(assistant_text)
-
-        return audio_out, user_text, assistant_text
-
     def reset(self):
-        """Clear conversation history."""
         self.history = []
